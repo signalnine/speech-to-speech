@@ -103,21 +103,24 @@ macOS and non-macOS dependencies are resolved automatically via platform markers
 
 On Linux, the Qwen3-TTS GGML backend comes from `faster-qwen3-tts[ggml]`. Its default `qwentts-cpp-python` wheel on PyPI targets CUDA 12.8. If your machine does not have the CUDA 12 runtime that wheel expects, install the matching wheel from the Hugging Face wheelhouse before installing `speech-to-speech`:
 
+The wheelhouse is a Hugging Face dataset repo, not a package index, so install the wheel by its direct `resolve` URL. The `x86_64` wheels are shown below; on ARM replace `x86_64` with `aarch64`.
+
 ```bash
+BASE=https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/resolve/main/whl
+
 # CUDA 13.x
-pip install "qwentts-cpp-python==0.3.1+cu130" \
-  -f https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/tree/main/whl/cu130
+pip install "$BASE/cu130/qwentts_cpp_python-0.3.1%2Bcu130-py3-none-manylinux_2_39_x86_64.whl"
 
 # CUDA 12.4
-pip install "qwentts-cpp-python==0.3.1+cu124" \
-  -f https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/tree/main/whl/cu124
+pip install "$BASE/cu124/qwentts_cpp_python-0.3.1%2Bcu124-py3-none-manylinux_2_35_x86_64.whl"
 
 # CPU-only fallback
-pip install "qwentts-cpp-python==0.3.1+cpu" \
-  -f https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/tree/main/whl/cpu
+pip install "$BASE/cpu/qwentts_cpp_python-0.3.1%2Bcpu-py3-none-manylinux_2_34_x86_64.manylinux_2_35_x86_64.whl"
 
 pip install speech-to-speech
 ```
+
+Check the [wheelhouse file listing](https://huggingface.co/datasets/andito/qwentts-cpp-python-wheels/tree/main/whl) for newer versions. The `+cu130` local version tag makes this wheel indistinguishable from the PyPI one to a resolver, so a later `pip install -U` or `uv sync` can quietly swap the CUDA 12.8 wheel back in; if the GGML backend starts failing with `OSError: libcudart.so.12: cannot open shared object file`, reinstall from the URL above. From a `uv` source checkout, note that plain `uv run` re-syncs against the lockfile and does exactly that -- launch with `uv run --no-sync` or call `./.venv/bin/speech-to-speech` directly.
 
 To use the previous CUDA-graphs implementation instead of GGML, pass `--qwen3_tts_backend torch`.
 
