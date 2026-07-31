@@ -6,6 +6,7 @@ import signal
 import sys
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from queue import Queue
 from sys import platform
@@ -289,20 +290,20 @@ def check_mac_settings(module_kwargs: ModuleArguments) -> None:
 
 
 def overwrite_device_argument(common_device: Optional[str], *handler_kwargs: Any) -> None:
-    if common_device:
-        for kwargs in handler_kwargs:
-            if hasattr(kwargs, "llm_device"):
-                kwargs.llm_device = common_device
-            if hasattr(kwargs, "tts_device"):
-                kwargs.tts_device = common_device
-            if hasattr(kwargs, "stt_device"):
-                kwargs.stt_device = common_device
-            if hasattr(kwargs, "paraformer_stt_device"):
-                kwargs.paraformer_stt_device = common_device
-            if hasattr(kwargs, "facebook_mms_device"):
-                kwargs.facebook_mms_device = common_device
-            if hasattr(kwargs, "qwen3_tts_device"):
-                kwargs.qwen3_tts_device = common_device
+    """Apply `--device` to every handler that exposes a device field.
+
+    Handler device fields are prefixed per handler (`parakeet_tdt_device`,
+    `kokoro_device`, ...) and only lose that prefix later, in `rename_args`.
+    Sweeping the `_device` suffix keeps new handlers covered automatically;
+    the previous hardcoded list silently skipped parakeet-tdt, faster-whisper,
+    chatTTS, pocket and kokoro.
+    """
+    if not common_device:
+        return
+    for kwargs in handler_kwargs:
+        for field in dataclass_fields(kwargs):
+            if field.name.endswith("_device"):
+                setattr(kwargs, field.name, common_device)
 
 
 def prepare_module_args(module_kwargs: ModuleArguments, *handler_kwargs: Any) -> None:
