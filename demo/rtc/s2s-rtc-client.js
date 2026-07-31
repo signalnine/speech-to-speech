@@ -738,6 +738,18 @@ export class S2sRtcRealtimeClient extends EventTarget {
     });
   }
 
+  /** Add a user-role text item with no speech behind it, for events the model
+   *  should react to but the user never said (a background job finishing).
+   *  Pair with `requestResponse()` so the model speaks about it.
+   *  @param {string} text */
+  sendUserNote(text) {
+    if (!text) return;
+    this._send({
+      type: "conversation.item.create",
+      item: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+  }
+
   /**
    * Ask the model to open the conversation exactly once. The synthetic user
    * prompt stays in conversation history, warming the prompt prefix reused by

@@ -199,6 +199,50 @@ button, top-right):
   calls the tool, the current frame is sent to the vision-language model so it can
   see what you're showing it.
 
+## Claude Code tool
+
+With `CLAUDE_CODE_ROOTS` set, the assistant can hand coding tasks to
+[Claude Code](https://claude.com/claude-code) running on this machine:
+
+```bash
+export CLAUDE_CODE_ROOTS=/home/you/projects/api:/home/you/projects/web
+```
+
+Colon-separated absolute paths. Each becomes a *project* named by its
+basename, and that name is what the model says out loud. The tool's `project`
+parameter is an enum of exactly those names, so a misheard project can't turn
+into a path the server has never seen -- the name is looked up in a dict and
+nothing is ever joined onto it. Duplicate basenames are refused at startup
+rather than resolved arbitrarily. Unset, the whole feature is off and the
+tools are never declared to the model (same shape as `SERPER_API_KEY`).
+
+Dispatch is asynchronous by necessity: a voice turn budgets about a second and
+a coding run takes far longer. `claude_code` returns a job id immediately, the
+assistant speaks a lead-in, and the browser polls `/api/claude/{id}`. When a
+job lands the client injects a user-role note and asks for a response, so the
+outcome gets spoken without the user prompting for it. `claude_code_status`
+and `claude_code_cancel` cover "how's that going?" and "stop".
+
+| Env | Default | What |
+|-----|---------|------|
+| `CLAUDE_CODE_ROOTS` | _(unset -- feature off)_ | Colon-separated project roots |
+| `CLAUDE_CODE_PERMISSION_MODE` | `plan` | Passed to `--permission-mode` |
+| `CLAUDE_CODE_MODEL` | _(CLI default)_ | Passed to `--model` |
+| `CLAUDE_CODE_TIMEOUT_S` | `600` | Kill a job after this long |
+| `CLAUDE_CODE_MAX_JOBS` | `20` | Retained job history |
+| `CLAUDE_CODE_BIN` | `claude` | Path to the CLI |
+
+> **`plan` is the default for a reason.** A dispatched task is built from a
+> speech transcript that nobody proofread, by a model that inferred the intent,
+> and no human sees a diff before it lands. Plan mode makes no edits. Moving to
+> `acceptEdits` or `bypassPermissions` is a deliberate choice -- worth pairing
+> with roots that point at a scratch worktree rather than your main checkout.
+
+Jobs run with `--add-dir` scoped to the one project root, the task is passed as
+a single argv element (never through a shell), and the server holds no API key:
+Claude Code uses its own auth, so it talks to Anthropic regardless of what the
+voice pipeline's LLM backend points at.
+
 ## Usage limits (deployed Space only)
 
 Conversation time is metered per UTC day by sign-in tier (see `limiter.py` /
@@ -244,6 +288,7 @@ transport pick, and `s2s.audio.inputId` / `s2s.audio.outputId` for devices).
 | `ui/dom.js` | Shared helpers: `$`, `escHtml`, `truncateError`, `DEBUG` |
 | `auth.py` | HF OAuth + per-request identity (tier, hashed keys) |
 | `limiter.py` | SQLite per-day talk-time budget (chunked server-clock reservation) |
+| `claude_code.py` | Claude Code job manager: project allowlist, `stream-json` parsing, cancel/timeout |
 | `ws/s2s-ws-client.js` | WebSocket handshake + OpenAI Realtime GA protocol |
 | `rtc/s2s-rtc-client.js` | WebRTC sibling: SDP handshake via `/api/calls`, events over the data channel, track audio |
 | `ws/codec.js` | base64 <-> PCM helpers + transcript extraction (pure) |

@@ -26,6 +26,10 @@ Endpoints:
   GET  /api/config           -> { search, lb, allowDirect, s2sUrl, rtc, iceServers, auth }
   GET  /api/me               -> login + tier + remaining budget (LB mode only)
   POST /api/search           -> { results, answer }  Google via Serper.dev
+  POST /api/claude           -> dispatch a Claude Code job; returns at once
+  GET  /api/claude           -> state of the most recent job
+  GET  /api/claude/{id}      -> state of one job
+  POST /api/claude/{id}/cancel -> { cancelled }
   POST /api/calls            -> proxies the WebRTC SDP offer to <s2s>/v1/realtime/calls
   POST /api/session          -> proxies <LB>/session: a grant, or a queue ticket
   GET  /api/queue/{id}       -> proxies <LB>/queue/{id}: position, or a grant on claim
@@ -48,6 +52,7 @@ import os
 from urllib.parse import urlsplit, urlunsplit
 
 import auth
+import claude_code
 import httpx
 import limiter
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -128,6 +133,35 @@ def _webrtc_calls_url(s2s_url: str) -> str:
     return urlunsplit((scheme, parts.netloc, path.rstrip("/") + "/calls", parts.query, ""))
 
 
+# Voice-dispatched Claude Code. Colon-separated absolute paths; the model picks
+# a project by basename and never sees or supplies a path. Unset disables the
+# feature outright, the same way a missing SERPER_API_KEY disables search.
+CLAUDE_PROJECTS = claude_code.load_projects(os.environ.get("CLAUDE_CODE_ROOTS", ""))
+CLAUDE_PERMISSION_MODE = (
+    os.environ.get("CLAUDE_CODE_PERMISSION_MODE", "").strip() or claude_code.DEFAULT_PERMISSION_MODE
+)
+if CLAUDE_PERMISSION_MODE not in claude_code.PERMISSION_MODES:
+    raise ValueError(
+        f"CLAUDE_CODE_PERMISSION_MODE={CLAUDE_PERMISSION_MODE!r} is not one of {claude_code.PERMISSION_MODES}"
+    )
+CLAUDE_MANAGER = (
+    claude_code.JobManager(
+        claude_bin=os.environ.get("CLAUDE_CODE_BIN", "").strip() or "claude",
+        permission_mode=CLAUDE_PERMISSION_MODE,
+        model=os.environ.get("CLAUDE_CODE_MODEL", "").strip() or None,
+        timeout_s=float(os.environ.get("CLAUDE_CODE_TIMEOUT_S", claude_code.DEFAULT_TIMEOUT_S)),
+        max_jobs=int(os.environ.get("CLAUDE_CODE_MAX_JOBS", claude_code.DEFAULT_MAX_JOBS)),
+    )
+    if CLAUDE_PROJECTS
+    else None
+)
+if CLAUDE_PROJECTS:
+    logger.info(
+        "Claude Code tool enabled: projects=%s permission_mode=%s",
+        ", ".join(sorted(CLAUDE_PROJECTS)),
+        CLAUDE_PERMISSION_MODE,
+    )
+
 SERPER_URL = "https://google.serper.dev/search"
 # Cap results so the tool output stays small enough to feed back to the model.
 MAX_RESULTS = 5
@@ -186,6 +220,10 @@ def config():
         "iceServers": RTC_ICE_SERVERS,
         "startupGreeting": STARTUP_GREETING,
         "auth": AUTH_ENABLED,
+        # Voice-dispatched Claude Code. The client declares the tool to the
+        # model only when this is on, and offers exactly these project names.
+        "claudeCode": bool(CLAUDE_PROJECTS),
+        "claudeProjects": sorted(CLAUDE_PROJECTS),
     }
 
 
@@ -270,6 +308,65 @@ async def search(req: SearchRequest):
         answer = kg.get("description") or None
 
     return JSONResponse({"query": query, "answer": answer, "results": results})
+
+
+class ClaudeRequest(BaseModel):
+    task: str
+    project: str
+
+
+def _claude_manager():
+    """The manager, or 503 when the deploy didn't configure any roots."""
+    if not CLAUDE_PROJECTS or CLAUDE_MANAGER is None:
+        raise HTTPException(status_code=503, detail="Claude Code is not configured on this server.")
+    return CLAUDE_MANAGER
+
+
+@app.post("/api/claude", status_code=202)
+def claude_dispatch(req: ClaudeRequest):
+    """Start a Claude Code job and return immediately.
+
+    Dispatch never blocks: a voice turn budgets about a second and a coding run
+    takes far longer, so the model gets a job id to speak a lead-in with and the
+    browser polls for the outcome.
+    """
+    manager = _claude_manager()
+    task = (req.task or "").strip()
+    if not task:
+        raise HTTPException(status_code=400, detail="Empty task.")
+    try:
+        workdir = claude_code.resolve_project(req.project, CLAUDE_PROJECTS)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    job_id = manager.start(task, workdir)
+    logger.info("claude job %s dispatched to %s", job_id, req.project)
+    return claude_code.public_view(manager.get(job_id))
+
+
+@app.get("/api/claude")
+def claude_latest():
+    """State of the most recent job — what "how's it going?" resolves to."""
+    job = _claude_manager().latest()
+    if job is None:
+        raise HTTPException(status_code=404, detail="No Claude Code jobs yet.")
+    return claude_code.public_view(job)
+
+
+@app.get("/api/claude/{job_id}")
+def claude_status(job_id: str):
+    job = _claude_manager().get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown job.")
+    return claude_code.public_view(job)
+
+
+@app.post("/api/claude/{job_id}/cancel")
+def claude_cancel(job_id: str):
+    manager = _claude_manager()
+    if manager.get(job_id) is None:
+        raise HTTPException(status_code=404, detail="Unknown job.")
+    return {"cancelled": manager.cancel(job_id)}
 
 
 @app.post("/api/calls")

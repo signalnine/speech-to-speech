@@ -1026,6 +1026,21 @@ export class S2sWsRealtimeClient extends EventTarget {
   }
 
   /**
+   * Add a user-role text item to the conversation without any speech behind
+   * it. Used for events the model should react to but the user never said —
+   * a background job finishing, for instance. Pair with `requestResponse()`
+   * so the model actually speaks about it.
+   * @param {string} text
+   */
+  sendUserNote(text) {
+    if (!text) return;
+    this._send({
+      type: "conversation.item.create",
+      item: { type: "message", role: "user", content: [{ type: "input_text", text }] },
+    });
+  }
+
+  /**
    * Ask the model to open the conversation exactly once. The synthetic user
    * prompt stays in conversation history, so the greeting warms the actual
    * prompt prefix reused by the first spoken turn.

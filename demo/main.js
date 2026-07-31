@@ -99,6 +99,75 @@ const TOOL_DEFS = {
   },
 };
 
+/**
+ * Claude Code tools, built at runtime because the project list comes from
+ * /api/config. The `project` enum constrains the model to configured names,
+ * so a misheard project can't turn into an unknown path.
+ * @returns {import("./ws/s2s-ws-client.js").ToolDef[]}
+ */
+function claudeToolDefs() {
+  if (!claudeEnabled || claudeProjects.length === 0) return [];
+  return [
+    {
+      type: "function",
+      name: "claude_code",
+      description:
+        "Hand a coding task to Claude Code, which works autonomously in one of the " +
+        "user's projects. Use it for anything involving reading, writing, testing or " +
+        "explaining code in those projects. The task runs in the background and takes " +
+        "a while, so say you're starting it, then keep talking normally — you will be " +
+        "told when it finishes. Give Claude Code the full task in one self-contained " +
+        "instruction; it cannot hear the conversation.",
+      parameters: {
+        type: "object",
+        properties: {
+          task: {
+            type: "string",
+            description:
+              "The complete instruction for Claude Code, written as if to a competent " +
+              "engineer who has not seen this conversation.",
+          },
+          project: {
+            type: "string",
+            description: "Which project to work in.",
+            enum: claudeProjects,
+          },
+        },
+        required: ["task", "project"],
+      },
+    },
+    {
+      type: "function",
+      name: "claude_code_status",
+      description:
+        "Check on a Claude Code job the user asks about ('how's that going?'). " +
+        "Omit job_id for the most recent one.",
+      parameters: {
+        type: "object",
+        properties: { job_id: { type: "string", description: "Defaults to the most recent job." } },
+        required: [],
+      },
+    },
+    {
+      type: "function",
+      name: "claude_code_cancel",
+      description:
+        "Stop a running Claude Code job when the user says to stop, cancel, or never mind. " +
+        "Omit job_id for the most recent one.",
+      parameters: {
+        type: "object",
+        properties: { job_id: { type: "string", description: "Defaults to the most recent job." } },
+        required: [],
+      },
+    },
+  ];
+}
+
+/** How often to check background Claude Code jobs. Slow on purpose: nothing
+ *  useful happens to a coding run in under a second, and each tick competes
+ *  with the audio path for main-thread time. */
+const CLAUDE_POLL_MS = 3000;
+
 /** Longest edge of the snapshot sent to the VLM, in px (keeps payload sane). */
 const SNAPSHOT_MAX_EDGE = 768;
 const SNAPSHOT_QUALITY = 0.7;
@@ -342,6 +411,14 @@ let activeTransport = "ws";
 let toolsEnabled = loadTools();
 // Whether the server holds a Serper key (learned from /api/config on load).
 let serverSearchKey = false;
+/** Whether the server has CLAUDE_CODE_ROOTS configured. */
+let claudeEnabled = false;
+/** @type {string[]} Project names the model may dispatch to. */
+let claudeProjects = [];
+/** @type {Set<string>} Job ids being watched for completion. */
+const claudeWatched = new Set();
+/** @type {ReturnType<typeof setInterval> | null} */
+let claudePollTimer = null;
 // A user-supplied key (fallback when the deploy has none). localStorage only.
 let userSearchKey = localStorage.getItem(STORAGE_KEYS.searchKey) || "";
 /** @type {MediaStream | null} */
@@ -357,6 +434,7 @@ function activeToolDefs() {
   const defs = [];
   if (toolsEnabled.web_search && searchAvailable()) defs.push(TOOL_DEFS.web_search);
   if (toolsEnabled.camera_snapshot) defs.push(TOOL_DEFS.camera_snapshot);
+  defs.push(...claudeToolDefs());
   return defs;
 }
 
@@ -873,6 +951,15 @@ async function runTool(name, argsJson, callId) {
         result.output = "The camera is not available right now.";
         client.sendToolOutput(callId, result.output);
       }
+    } else if (name === "claude_code") {
+      result.output = await execClaudeDispatch(args);
+      client.sendToolOutput(callId, result.output);
+    } else if (name === "claude_code_status") {
+      result.output = await execClaudeStatus(typeof args.job_id === "string" ? args.job_id : "");
+      client.sendToolOutput(callId, result.output);
+    } else if (name === "claude_code_cancel") {
+      result.output = await execClaudeCancel(typeof args.job_id === "string" ? args.job_id : "");
+      client.sendToolOutput(callId, result.output);
     } else {
       result.output = `Unknown tool: ${name}`;
       client.sendToolOutput(callId, result.output);
@@ -887,6 +974,127 @@ async function runTool(name, argsJson, callId) {
   // it) so it's in context for the reply. Other tools: a bare create.
   client.requestResponse(result.image ? { image: result.image } : undefined);
   return result;
+}
+
+// ── Claude Code tools ─────────────────────────────────────────────────────
+// Dispatch returns as soon as the job is queued: a voice turn budgets about a
+// second and a coding run takes far longer, so the model acknowledges the task
+// and `watchClaudeJob` speaks the outcome once it lands.
+
+/** @param {Record<string, unknown>} args @returns {Promise<string>} */
+async function execClaudeDispatch(args) {
+  const task = typeof args.task === "string" ? args.task.trim() : "";
+  const project = typeof args.project === "string" ? args.project.trim() : "";
+  if (!task) return "No task given — ask the user what they want done.";
+  if (!project) return `No project given. Available projects: ${claudeProjects.join(", ")}.`;
+
+  const res = await fetch("api/claude", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ task, project }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) return `Could not start the job: ${json.detail || res.status}`;
+
+  watchClaudeJob(json.job_id);
+  return (
+    `Started Claude Code on "${project}" (job ${json.job_id}). It's running in the background; ` +
+    `you'll be told when it finishes. Tell the user it's underway and carry on.`
+  );
+}
+
+/** @param {string} jobId @returns {Promise<string>} */
+async function execClaudeStatus(jobId) {
+  const res = await fetch(jobId ? `api/claude/${encodeURIComponent(jobId)}` : "api/claude");
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 404) return "There's no such job — nothing is running right now.";
+  if (!res.ok) return `Could not check the job: ${json.detail || res.status}`;
+  return describeClaudeJob(json);
+}
+
+/** @param {string} jobId @returns {Promise<string>} */
+async function execClaudeCancel(jobId) {
+  let id = jobId;
+  if (!id) {
+    const latest = await fetch("api/claude").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (!latest) return "There's no job to cancel.";
+    id = latest.job_id;
+  }
+  const res = await fetch(`api/claude/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+  if (res.status === 404) return "There's no such job to cancel.";
+  const json = await res.json().catch(() => ({}));
+  claudeWatched.delete(id);
+  return json.cancelled ? `Cancelled job ${id}.` : `Job ${id} had already finished.`;
+}
+
+/** Render a job as a sentence the model can speak from.
+ *  @param {any} job @returns {string} */
+function describeClaudeJob(job) {
+  const task = job.task ? ` (task: ${job.task})` : "";
+  switch (job.status) {
+    case "running":
+      return `Job ${job.job_id} is still running after ${job.elapsed_s}s${task}.` +
+        (job.progress ? ` Latest: ${job.progress}` : "");
+    case "done":
+      return `Job ${job.job_id} finished in ${job.elapsed_s}s${task}. Result: ${job.summary}`;
+    case "failed":
+      return `Job ${job.job_id} failed${task}. Reason: ${job.summary}`;
+    case "cancelled":
+      return `Job ${job.job_id} was cancelled${task}.`;
+    case "timeout":
+      return `Job ${job.job_id} timed out${task}. ${job.summary}`;
+    default:
+      return `Job ${job.job_id} is in state ${job.status}${task}.`;
+  }
+}
+
+/** Watch a job and have the assistant speak the outcome unprompted.
+ *  @param {string} jobId */
+function watchClaudeJob(jobId) {
+  if (!jobId) return;
+  claudeWatched.add(jobId);
+  if (claudePollTimer !== null) return;
+  claudePollTimer = setInterval(pollClaudeJobs, CLAUDE_POLL_MS);
+}
+
+/** Stop watching (connection closed — nobody left to speak to). */
+function stopClaudeWatching() {
+  claudeWatched.clear();
+  if (claudePollTimer !== null) {
+    clearInterval(claudePollTimer);
+    claudePollTimer = null;
+  }
+}
+
+async function pollClaudeJobs() {
+  for (const jobId of [...claudeWatched]) {
+    let job;
+    try {
+      const res = await fetch(`api/claude/${encodeURIComponent(jobId)}`);
+      if (res.status === 404) { claudeWatched.delete(jobId); continue; }
+      if (!res.ok) continue;
+      job = await res.json();
+    } catch {
+      continue; // Transient; try again next tick.
+    }
+    if (job.status === "running") continue;
+
+    claudeWatched.delete(jobId);
+    if (!client) continue;
+    if (DEBUG) console.debug(`[claude] job ${jobId} -> ${job.status}, injecting result`);
+    // A user-role note plus a response.create: requestResponse() serializes
+    // against any in-flight response, so this never trips the backend's
+    // conversation_already_has_active_response guard mid-turn.
+    client.sendUserNote(
+      `[Background job update — the user did not say this. ${describeClaudeJob(job)} ` +
+      `Tell them the outcome in one or two sentences, in your own words.]`
+    );
+    client.requestResponse();
+  }
+  if (claudeWatched.size === 0 && claudePollTimer !== null) {
+    clearInterval(claudePollTimer);
+    claudePollTimer = null;
+  }
 }
 
 /** @param {string} query @returns {Promise<string>} */
@@ -927,6 +1135,8 @@ async function fetchConfig() {
     if (res.ok) {
       const json = await res.json();
       serverSearchKey = !!json.search;
+      claudeEnabled = !!json.claudeCode;
+      claudeProjects = Array.isArray(json.claudeProjects) ? json.claudeProjects : [];
       lbMode = !!json.lb;
       // Lock to LB mode only when the deploy reports a load balancer.
       allowDirect = json.allowDirect ?? !lbMode;
@@ -1668,6 +1878,9 @@ async function teardown() {
   stopJoinCountdown();
   endTrackedSession();
   endQueueTicket();
+  // Jobs keep running server-side, but with the connection gone there is
+  // nobody to speak the result to; `claude_code_status` picks them up again.
+  stopClaudeWatching();
   chat.reset({ dismiss: true });
   if (client) {
     try {
